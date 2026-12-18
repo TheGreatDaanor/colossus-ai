@@ -1369,7 +1369,11 @@ export class ScannerService {
         status: 'ok',
         discoveredFrom: target.id,
         discoveredVia: 'graphql-probe',
-        graphqlEndpoint: { introspection: endpoint.introspection, detectedBy: endpoint.detectedBy },
+        graphqlEndpoint: {
+          introspection: endpoint.introspection,
+          ...(endpoint.reason === undefined ? {} : { reason: endpoint.reason }),
+          detectedBy: endpoint.detectedBy,
+        },
       })
       .returning()
       .get();
