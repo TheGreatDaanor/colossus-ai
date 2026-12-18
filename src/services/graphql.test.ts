@@ -102,4 +102,64 @@ describe('probeHost', () => {
       '/api/v1/graphql',
     ]);
   });
+
+  describe('when introspection does not succeed after detection', () => {
+    // Detection by `__typename` always succeeds here; only the introspection request
+    // gets the response under test.
+    function hostWhoseIntrospection(answer: () => Promise<Response>) {
+      return async (url: string, init: RequestInit): Promise<Response> => {
+        if (new URL(url).pathname !== '/graphql') return new Response('not found', { status: 404 });
+        const { query } = JSON.parse(String(init.body)) as { query: string };
+        return query.includes('__schema') ? answer() : Response.json({ data: { __typename: 'Query' } });
+      };
+    }
+
+    const probe = (answer: () => Promise<Response>) =>
+      probeHost(new URL('https://api.example.com/'), hostWhoseIntrospection(answer));
+
+    it('reports disabled when the server answers with GraphQL errors and no __schema', async () => {
+      const result = await probe(async () =>
+        Response.json({ errors: [{ message: 'GraphQL introspection is not allowed' }] }),
+      );
+
+      expect(result.endpoint).toEqual({
+        url: 'https://api.example.com/graphql',
+        detectedBy: 'typename',
+        introspection: 'disabled',
+      });
+    });
+
+    it('reports unavailable (timeout) when the introspection request times out', async () => {
+      const result = await probe(async () => {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      });
+
+      expect(result.endpoint).toMatchObject({ introspection: 'unavailable', reason: 'timeout' });
+    });
+
+    it('reports unavailable (network-error) when the connection fails', async () => {
+      const result = await probe(async () => {
+        throw new TypeError('fetch failed');
+      });
+
+      expect(result.endpoint).toMatchObject({ introspection: 'unavailable', reason: 'network-error' });
+    });
+
+    it('reports unavailable (server-error) on a 5xx, even with a GraphQL-looking body', async () => {
+      const result = await probe(async () => Response.json({ errors: [{ message: 'boom' }] }, { status: 503 }));
+
+      expect(result.endpoint).toMatchObject({ introspection: 'unavailable', reason: 'server-error' });
+    });
+
+    it('reports unavailable (response-too-large) past the 1 MB cap, without parsing the body', async () => {
+      // Valid JSON that would read as "enabled" if it were parsed at all.
+      const padding = 'x'.repeat(1024 * 1024);
+      const result = await probe(async () =>
+        Response.json({ data: { __schema: { queryType: { name: 'Query' }, types: [] } }, padding }),
+      );
+
+      expect(result.endpoint).toMatchObject({ introspection: 'unavailable', reason: 'response-too-large' });
+      expect(result.endpoint?.evidence).toBeUndefined();
+    });
+  });
 });

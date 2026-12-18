@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Finding, Scan, ScanTarget, ScannerService } from '../services/scanner.js';
-import type { GraphqlIntrospectionEvidence } from '../services/graphql.js';
+import type { GraphqlIntrospectionEvidence, GraphqlReason } from '../services/graphql.js';
 import type { SsrfEvidence } from '../services/ssrf-probe.js';
 
 function escapeHtml(value: unknown): string {
@@ -174,6 +174,41 @@ function findingsTable(findingList: Finding[]): string {
   return `<table><thead><tr>${header}</tr></thead><tbody>${rows}</tbody></table>`;
 }
 
+// The one place GraphQL reasons are put into words. Partial: a reason missing here
+// still shows, as its raw value.
+const GRAPHQL_REASON_WORDING: Partial<Record<GraphqlReason, string>> = {
+  'timeout': 'timed out',
+  'network-error': 'network error',
+  'server-error': 'server error',
+  'blocked-by-guard': 'blocked by the SSRF guard',
+  'rate-limited': 'rate limited',
+  'redirected': 'redirected',
+  'response-too-large': 'response over 1 MB',
+  'auth-required': 'authentication required',
+  'off-by-operator': 'turned off by the operator',
+};
+
+function graphqlReasonText(reason: string | undefined): string {
+  if (reason === undefined) return 'unknown reason';
+  // hasOwn, not a bare lookup: a stored "constructor" must not find Object's own key.
+  if (Object.hasOwn(GRAPHQL_REASON_WORDING, reason)) {
+    return GRAPHQL_REASON_WORDING[reason as GraphqlReason] as string;
+  }
+  return escapeHtml(reason);
+}
+
+// Anything short of a real "enabled" says so on the row, so a failed check never reads
+// as a clean one.
+function graphqlStatus(target: ScanTarget): string {
+  const state = target.graphqlEndpoint;
+  if (state == null || state.introspection === 'enabled') return '';
+  const text =
+    state.introspection === 'disabled'
+      ? 'GraphQL: introspection disabled'
+      : `GraphQL: not tested (${graphqlReasonText(state.reason)})`;
+  return `<p>${text}</p>`;
+}
+
 // Where a target came from: the operator's own submission, a host the program's
 // inventory turned up, or a link the crawl followed. An operator reading results
 // needs to tell them apart — they never typed most of these URLs.
@@ -199,7 +234,7 @@ function targetsTable(targets: (ScanTarget & { findings: Finding[] })[]): string
         <td>${target.responseTimeMs ?? ''}</td>
         <td>${escapeHtml(target.redirectLocation ?? '')}</td>
         <td>${escapeHtml(target.error ?? '')}</td>
-        <td>${ssrfNotTested(target)}${findingsTable(target.findings)}</td>
+        <td>${graphqlStatus(target)}${ssrfNotTested(target)}${findingsTable(target.findings)}</td>
       </tr>`,
     )
     .join('');
