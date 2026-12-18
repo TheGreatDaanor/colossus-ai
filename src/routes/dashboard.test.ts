@@ -214,6 +214,47 @@ describe('GET /dashboard/scans/:id — SSRF report surface', () => {
     );
   });
 
+  describe('GraphQL endpoint status line', () => {
+    const graphqlTarget = (graphqlEndpoint: Record<string, unknown>) => ({
+      ...baseTarget,
+      url: 'https://api.example.com/graphql',
+      discoveredVia: 'graphql-probe',
+      graphqlEndpoint: { detectedBy: 'typename', ...graphqlEndpoint },
+      findings: [],
+    });
+
+    it('says introspection disabled', async () => {
+      const html = await render(graphqlTarget({ introspection: 'disabled' }));
+
+      expect(html).toContain('GraphQL: introspection disabled');
+    });
+
+    it('says not tested, with the reason in words, when introspection was unavailable', async () => {
+      const html = await render(graphqlTarget({ introspection: 'unavailable', reason: 'response-too-large' }));
+
+      expect(html).toContain('GraphQL: not tested (response over 1 MB)');
+    });
+
+    it('falls back to the raw reason, escaped, for a reason it has no wording for', async () => {
+      const html = await render(graphqlTarget({ introspection: 'unavailable', reason: '<script>x</script>' }));
+
+      expect(html).toContain('GraphQL: not tested (&lt;script&gt;x&lt;/script&gt;)');
+      expect(html).not.toContain('<script>x');
+    });
+
+    it('treats an inherited object key as an unknown reason, not as wording', async () => {
+      const html = await render(graphqlTarget({ introspection: 'unavailable', reason: 'constructor' }));
+
+      expect(html).toContain('GraphQL: not tested (constructor)');
+    });
+
+    it('shows no status line when introspection is enabled', async () => {
+      const html = await render(graphqlTarget({ introspection: 'enabled' }));
+
+      expect(html).not.toContain('GraphQL: ');
+    });
+  });
+
   it('shows the matched signature on an internal-read finding and omits absent fields', async () => {
     const evidence = {
       kind: 'ssrf',
