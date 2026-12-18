@@ -39,6 +39,7 @@ import {
   type VersionBanner,
   findingInstanceKey,
 } from './passive-checks.js';
+import { probeHost, type GraphqlFetch } from './graphql.js';
 import {
   scans,
   scanTargets,
@@ -468,12 +469,22 @@ type DiscoveryContext = {
   // normalised (`https://example.com/`). Comparing them raw let a root page
   // linking to `/` book itself a second time.
   seenUrls: Set<string>;
+  // Origins already probed for GraphQL this run: probing is once per host, not once
+  // per page, and the check-and-add below has no await between them.
+  graphqlProbedOrigins: Set<string>;
   depthOf: Map<number, number>;
   rootOf: Map<number, number>;
   discoveredCount: Map<number, Budget>;
 };
 
 const CVE_FINDING_CATEGORY = 'known-vulnerability';
+// The schema being public is the defect, whatever it contains, so severity never
+// rises with `mutationsExposed`; the oracle can't fire by accident, so definitive.
+const GRAPHQL_INTROSPECTION_FINDING = {
+  category: 'graphql-introspection',
+  severity: 'low',
+  confidence: 'definitive',
+} as const satisfies Pick<PendingFinding, 'category' | 'severity' | 'confidence'>;
 // A version-string match doesn't prove a fix wasn't backported, so CVE findings stay
 // `possible` confidence (per the PRD) rather than `definitive`. Severity isn't reported
 // by a bare OSV.dev match in this v1 integration, so every match is treated as `high` —
@@ -760,6 +771,7 @@ export class ScannerService {
       discoveredAt: new Date(),
       robotsByOrigin: new Map(),
       seenUrls: new Set(targetRows.map((t) => sameTargetKey(t.url))),
+      graphqlProbedOrigins: new Set(),
       depthOf: new Map(targetRows.map((t) => [t.id, 0])),
       rootOf: new Map(targetRows.map((t) => [t.id, t.id])),
       discoveredCount: new Map(targetRows.map((t) => [t.id, new Budget(MAX_DISCOVERED_PER_ROOT)])),
@@ -935,6 +947,9 @@ export class ScannerService {
         if (ssrf !== null) await ssrf.fire(targetUrl, target.id);
       }
 
+      // Before the crawl, and in both modes: the two probe queries are read-only.
+      await this.#probeGraphql(target, targetUrl, userAgent, discovery, llmCache);
+
       // Discovery runs regardless of mode — it's non-intrusive HTML parsing, not a
       // payload-sending check, so it isn't gated behind the active-mode attestation.
       const discovered = await this.#discoverTargets(target, targetUrl, html, robotsBody, userAgent, discovery);
@@ -1015,7 +1030,7 @@ export class ScannerService {
       if (discovery.discoveredCount.get(rootId)?.tryConsume() !== true) break;
 
       discovery.seenUrls.add(sameTargetKey(url));
-      rows.push({ scanId: target.scanId, url, status: 'pending', discoveredFrom: target.id });
+      rows.push({ scanId: target.scanId, url, status: 'pending', discoveredFrom: target.id, discoveredVia: 'crawl' });
     }
 
     if (rows.length === 0) return [];
@@ -1317,6 +1332,67 @@ export class ScannerService {
   // Same-origin GETs for ordinary paths: no payload, so this runs in passive mode and
   // needs no attestation. The host has already cleared the SSRF guard in #processTarget
   // and every probe URL is built against it, so no probe can reach a different host.
+  // Probes the target's host for a GraphQL endpoint, once per origin per run. A hit
+  // becomes its own target row, owned by the GraphQL module: it is never queued, so it
+  // gets no crawl, no passive checks and no active checks, and it sits outside the
+  // discovery cap. The host already passed the SSRF guard in #processTarget, and
+  // redirects are never followed, so a POST is never re-sent elsewhere.
+  async #probeGraphql(
+    target: ScanTarget,
+    targetUrl: URL,
+    userAgent: string,
+    discovery: DiscoveryContext,
+    llmCache: Map<string, (LlmEnrichment | null)[]>,
+  ): Promise<void> {
+    if (discovery.graphqlProbedOrigins.has(targetUrl.origin)) return;
+    discovery.graphqlProbedOrigins.add(targetUrl.origin);
+
+    const fetch: GraphqlFetch = (url, init) =>
+      this.#fetchImpl(url, {
+        ...init,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.#timeoutMs),
+        headers: { ...(init.headers as Record<string, string>), 'user-agent': userAgent },
+      });
+    const { endpoint } = await probeHost(targetUrl, fetch);
+    if (endpoint === null) return;
+
+    const key = sameTargetKey(endpoint.url);
+    if (discovery.seenUrls.has(key)) return;
+    discovery.seenUrls.add(key);
+
+    const row = this.#db
+      .insert(scanTargets)
+      .values({
+        scanId: target.scanId,
+        url: endpoint.url,
+        status: 'ok',
+        discoveredFrom: target.id,
+        discoveredVia: 'graphql-probe',
+        graphqlEndpoint: { introspection: endpoint.introspection, detectedBy: endpoint.detectedBy },
+      })
+      .returning()
+      .get();
+
+    if (endpoint.evidence === undefined) return;
+    const finding: PendingFinding = {
+      category: GRAPHQL_INTROSPECTION_FINDING.category,
+      severity: GRAPHQL_INTROSPECTION_FINDING.severity,
+      confidence: GRAPHQL_INTROSPECTION_FINDING.confidence,
+    };
+    const [enrichment] = await this.#enrichFindings([finding], llmCache, target.scanId, endpoint.url);
+    this.#db
+      .insert(findings)
+      .values({
+        scanTargetId: row.id,
+        ...finding,
+        structuredEvidence: JSON.stringify(endpoint.evidence),
+        explanation: enrichment?.explanation ?? null,
+        suggestedFix: enrichment?.suggestedFix ?? null,
+      })
+      .run();
+  }
+
   async #probeExposedFiles(targetUrl: URL, userAgent: string, budget: Budget): Promise<PendingFinding[]> {
     const result: PendingFinding[] = [];
 

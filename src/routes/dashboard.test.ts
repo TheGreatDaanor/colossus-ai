@@ -159,6 +159,61 @@ describe('GET /dashboard/scans/:id — SSRF report surface', () => {
     expect(html).toContain('metadata read: not demonstrated');
   });
 
+  it('renders graphql introspection proof as labeled fields instead of raw JSON', async () => {
+    const evidence = {
+      kind: 'graphql-introspection',
+      url: 'https://api.example.com/graphql',
+      queryType: 'Query',
+      typeCount: 42,
+      mutationsExposed: true,
+    };
+    const html = await render({
+      ...baseTarget,
+      findings: [
+        { ...baseFinding, category: 'graphql-introspection', severity: 'low', structuredEvidence: JSON.stringify(evidence) },
+      ],
+    });
+
+    expect(html).not.toContain('&quot;kind&quot;');
+    expect(html).toMatch(/<dt>endpoint<\/dt><dd>https:\/\/api\.example\.com\/graphql<\/dd>/);
+    expect(html).toMatch(/<dt>query type<\/dt><dd>Query<\/dd>/);
+    expect(html).toMatch(/<dt>types exposed<\/dt><dd>42<\/dd>/);
+    expect(html).toMatch(/<dt>mutations exposed<\/dt><dd>yes<\/dd>/);
+  });
+
+  it('falls back to escaped raw JSON for malformed graphql evidence instead of failing the page', async () => {
+    const malformed = JSON.stringify({ kind: 'graphql-introspection', url: 'https://api.example.com/graphql' });
+    const html = await render({
+      ...baseTarget,
+      findings: [{ ...baseFinding, category: 'graphql-introspection', structuredEvidence: malformed }],
+    });
+
+    expect(html).toContain('&quot;kind&quot;:&quot;graphql-introspection&quot;');
+    expect(html).not.toContain('<dt>types exposed</dt>');
+  });
+
+  it('labels a probe-found GraphQL endpoint with the target it was probed from', async () => {
+    const root = { ...baseTarget, id: 1, url: 'https://api.example.com/', findings: [] };
+    const endpoint = {
+      ...baseTarget,
+      id: 2,
+      url: 'https://api.example.com/graphql',
+      discoveredFrom: 1,
+      discoveredVia: 'graphql-probe',
+      graphqlEndpoint: { introspection: 'enabled', detectedBy: 'typename' },
+      findings: [],
+    };
+    const service = {
+      getScan: async () => ({ id: 1, name: 'gql', status: 'completed', targets: [root, endpoint] }),
+    } as unknown as ScannerService;
+
+    const html = await (await createDashboardRoutes(service).request('/dashboard/scans/1')).text();
+
+    expect(html).toMatch(
+      /https:\/\/api\.example\.com\/graphql<\/td>\s*<td>GraphQL probe from https:\/\/api\.example\.com\/<\/td>/,
+    );
+  });
+
   it('shows the matched signature on an internal-read finding and omits absent fields', async () => {
     const evidence = {
       kind: 'ssrf',

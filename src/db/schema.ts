@@ -29,6 +29,18 @@ export type InjectionAttempt = {
   error?: string;
 };
 
+// A GraphQL endpoint's introspection result, set only on rows the GraphQL module owns
+// (see `graphql.ts`): such a row skips every passive and active check.
+export type GraphqlEndpointState = {
+  introspection: 'enabled' | 'disabled' | 'unknown' | 'unavailable';
+  reason?: string;
+  detectedBy: 'typename' | 'error-shape';
+};
+
+// How a discovered target was first found. Null on rows written before GraphQL
+// probing existed, which were all found by the crawl.
+export type DiscoveredVia = 'crawl' | 'graphql-probe';
+
 export const scans = sqliteTable('scans', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   name: text('name').notNull(),
@@ -65,6 +77,8 @@ export const scanTargets = sqliteTable('scan_targets', {
   // The inventory host this target came from, so results can show which targets
   // the operator never submitted. Null for a submitted or crawl-discovered URL.
   enumeratedHostId: integer('enumerated_host_id').references((): AnySQLiteColumn => enumeratedHosts.id),
+  discoveredVia: text('discovered_via').$type<DiscoveredVia>(),
+  graphqlEndpoint: text('graphql_endpoint', { mode: 'json' }).$type<GraphqlEndpointState>(),
 });
 
 export const findings = sqliteTable('findings', {

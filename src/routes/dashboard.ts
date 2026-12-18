@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import type { Finding, Scan, ScanTarget, ScannerService } from '../services/scanner.js';
+import type { GraphqlIntrospectionEvidence } from '../services/graphql.js';
 import type { SsrfEvidence } from '../services/ssrf-probe.js';
 
 function escapeHtml(value: unknown): string {
@@ -78,10 +79,40 @@ function parseSsrfEvidence(raw: string | null): SsrfEvidence | null {
   return wellFormed ? (parsed as unknown as SsrfEvidence) : null;
 }
 
+// Counts only, never type names: the report must not hold what the defect exposes.
+function graphqlEvidence(evidence: GraphqlIntrospectionEvidence): string {
+  return definitionList([
+    ['endpoint', evidence.url],
+    ['query type', evidence.queryType],
+    ['types exposed', String(evidence.typeCount)],
+    ['mutations exposed', evidence.mutationsExposed ? 'yes' : 'no'],
+  ]);
+}
+
+// Same fallback rule as SSRF: only the full shape renders as fields.
+function parseGraphqlEvidence(raw: string | null): GraphqlIntrospectionEvidence | null {
+  if (raw === null) return null;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || parsed.kind !== 'graphql-introspection') return null;
+  const wellFormed =
+    typeof parsed.url === 'string' &&
+    typeof parsed.queryType === 'string' &&
+    typeof parsed.typeCount === 'number' &&
+    typeof parsed.mutationsExposed === 'boolean';
+  return wellFormed ? (parsed as unknown as GraphqlIntrospectionEvidence) : null;
+}
+
 function findingCell(finding: Finding, col: string): string {
   if (col === 'structuredEvidence') {
     const ssrf = parseSsrfEvidence(finding.structuredEvidence);
     if (ssrf !== null) return ssrfEvidence(ssrf);
+    const graphql = parseGraphqlEvidence(finding.structuredEvidence);
+    if (graphql !== null) return graphqlEvidence(graphql);
   }
   return escapeHtml((finding as unknown as Record<string, unknown>)[col]);
 }
@@ -146,18 +177,23 @@ function findingsTable(findingList: Finding[]): string {
 // Where a target came from: the operator's own submission, a host the program's
 // inventory turned up, or a link the crawl followed. An operator reading results
 // needs to tell them apart — they never typed most of these URLs.
-function targetSource(target: ScanTarget): string {
+function targetSource(target: ScanTarget, urlOf: Map<number, string>): string {
   if (target.enumeratedHostId !== null) return 'inventory';
+  if (target.discoveredVia === 'graphql-probe') {
+    const parent = target.discoveredFrom === null ? undefined : urlOf.get(target.discoveredFrom);
+    return parent === undefined ? 'GraphQL probe' : `GraphQL probe from ${escapeHtml(parent)}`;
+  }
   if (target.discoveredFrom !== null) return 'discovered';
   return 'submitted';
 }
 
 function targetsTable(targets: (ScanTarget & { findings: Finding[] })[]): string {
+  const urlOf = new Map(targets.map((target) => [target.id, target.url]));
   const rows = targets
     .map(
       (target) => `<tr>
         <td>${escapeHtml(target.url)}</td>
-        <td>${targetSource(target)}</td>
+        <td>${targetSource(target, urlOf)}</td>
         <td>${escapeHtml(target.status)}</td>
         <td>${target.statusCode ?? ''}</td>
         <td>${target.responseTimeMs ?? ''}</td>
