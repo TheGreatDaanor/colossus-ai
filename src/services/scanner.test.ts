@@ -1135,8 +1135,11 @@ describe('ScannerService exposed-file probing', () => {
     await completedScan(svc, scan.id);
 
     // 1 primary fetch + exactly 2 extra (robots.txt and probes share the allowance);
-    // unbounded, this target would spend 1 + robots + 4 probes = 6.
-    expect(fetchImpl.mock.calls.length).toBe(3);
+    // unbounded, this target would spend 1 + robots + 4 probes = 6. GraphQL probes are
+    // POSTs outside this allowance, bounded by their own fixed path list instead.
+    const calls = fetchImpl.mock.calls as unknown as [string, RequestInit][];
+    expect(calls.filter(([, init]) => init.method !== 'POST')).toHaveLength(3);
+    expect(calls.filter(([, init]) => init.method === 'POST')).toHaveLength(4);
   });
 
   it('gives each target its own allowance rather than a shared global one', async () => {
@@ -2520,5 +2523,114 @@ describe('ScannerService finding newness', () => {
 
     const reread = (await svc.getScan(first.id))?.targets.flatMap((t) => t.findings) ?? [];
     expect(reread.every((f) => f.isNew)).toBe(true);
+  });
+});
+
+describe('ScannerService GraphQL probing', () => {
+  // The submitted page answers every GET; `/graphql` answers GraphQL POSTs with
+  // introspection enabled. Every other path 404s.
+  function graphqlHostFetch(): FetchImpl {
+    return vi.fn(async (url: string, init: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (init.method === 'POST' && path === '/graphql') {
+        const { query } = JSON.parse(String(init.body)) as { query: string };
+        return Response.json(
+          query.includes('__schema')
+            ? { data: { __schema: { queryType: { name: 'Query' }, mutationType: null, types: [{ name: 'Query' }] } } }
+            : { data: { __typename: 'Query' } },
+        );
+      }
+      if (path === '/') return okResponse();
+      return new Response('not found', { status: 404 });
+    });
+  }
+
+  // Against a real server and the real fetch: a fake would never follow a redirect,
+  // so only this proves the scanner's GraphQL POSTs don't either.
+  it('never re-sends a GraphQL probe across a redirect', async () => {
+    const posted: string[] = [];
+    const server = createServer((req, res) => {
+      if (req.method === 'POST') posted.push(req.url ?? '');
+      if (req.method === 'POST' && req.url === '/graphql') {
+        res.writeHead(307, { location: '/elsewhere' });
+        res.end();
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/elsewhere') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: { __typename: 'Query' } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    try {
+      const svc = new ScannerService(createDb(':memory:'), {
+        tlsCheckImpl: okTlsCheckImpl(),
+        allowedHosts: ['127.0.0.1'],
+      });
+
+      const scan = await svc.startScan([`http://127.0.0.1:${port}/`]);
+      const done = await completedScan(svc, scan.id);
+
+      expect(posted).not.toContain('/elsewhere');
+      expect(done.targets.some((t) => t.graphqlEndpoint !== null)).toBe(false);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('probes each host once, not once per crawled page', async () => {
+    const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
+      if (init.method === 'POST') return new Response('not found', { status: 404 });
+      const path = new URL(url).pathname;
+      if (path === '/' || path === '/about') {
+        return new Response('<a href="/about">about</a>', { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    const svc = new ScannerService(createDb(':memory:'), {
+      fetchImpl: fetchImpl as unknown as FetchImpl,
+      tlsCheckImpl: okTlsCheckImpl(),
+    });
+
+    const scan = await svc.startScan(['https://www.example.com/']);
+    const done = await completedScan(svc, scan.id);
+
+    expect(done.targets.map((t) => t.url)).toContain('https://www.example.com/about');
+    const posts = (fetchImpl.mock.calls as unknown as [string, RequestInit][]).filter(([, i]) => i.method === 'POST');
+    expect(posts).toHaveLength(4);
+  });
+
+  it('records a probe-found endpoint as its own target carrying an introspection finding', async () => {
+    const db = createDb(':memory:');
+    const svc = new ScannerService(db, { fetchImpl: graphqlHostFetch(), tlsCheckImpl: okTlsCheckImpl() });
+
+    const scan = await svc.startScan(['https://api.example.com/']);
+    const done = await completedScan(svc, scan.id);
+
+    const root = done.targets.find((t) => t.url === 'https://api.example.com/');
+    const endpoint = done.targets.find((t) => t.url === 'https://api.example.com/graphql');
+    expect(endpoint).toMatchObject({
+      discoveredFrom: root?.id,
+      discoveredVia: 'graphql-probe',
+      graphqlEndpoint: { introspection: 'enabled', detectedBy: 'typename' },
+    });
+    expect(endpoint?.findings).toHaveLength(1);
+    expect(endpoint?.findings[0]).toMatchObject({
+      category: 'graphql-introspection',
+      severity: 'low',
+      confidence: 'definitive',
+      isNew: true,
+    });
+    expect(JSON.parse(endpoint?.findings[0]?.structuredEvidence ?? 'null')).toEqual({
+      kind: 'graphql-introspection',
+      url: 'https://api.example.com/graphql',
+      queryType: 'Query',
+      typeCount: 1,
+      mutationsExposed: false,
+    });
   });
 });
